@@ -6,7 +6,7 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
-from dataset import (SidewalkDataset, build_category_masks, build_transform, build_vocabulary, compute_pos_weight,
+from dataset import (PROCESSED_DIR, REPO_DIR, SidewalkDataset, build_category_masks, build_transform, build_vocabulary, compute_pos_weight,
                      load_samples, rare_tag_sampler, train_val_split)
 from losses import MaskedBCELoss, MaskedFocalLoss
 from metrics import apply_thresholds, collect_predictions, per_tag_metrics, summarize, tune_thresholds
@@ -20,8 +20,8 @@ PRETRAINED_DEFAULTS = {'epochs': 15, 'batch_size': 32, 'image_size': 224, 'lr': 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='Train the category-masked sidewalk tagger')
-    parser.add_argument('--data-dir', default='data/processed')
-    parser.add_argument('--output-dir', default='checkpoints')
+    parser.add_argument('--data-dir', default=PROCESSED_DIR)
+    parser.add_argument('--output-dir', default=os.path.join(REPO_DIR, 'checkpoints'))
     parser.add_argument('--backbone', choices=['cnn', 'resnet50', 'dinov2', 'clip'], default='cnn')
     parser.add_argument('--loss', choices=['bce', 'weighted_bce', 'focal'], default='bce')
     parser.add_argument('--oversample', action='store_true', help='oversample images with rare tags')

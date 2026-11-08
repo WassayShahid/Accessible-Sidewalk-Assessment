@@ -9,6 +9,10 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset, WeightedRandomSampler
 from torchvision import transforms
 
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+RAW_DIR = os.path.join(REPO_DIR, 'data', 'raw')
+PROCESSED_DIR = os.path.join(REPO_DIR, 'data', 'processed')
+
 CATEGORIES = ['CurbRamp', 'SurfaceProblem', 'Obstacle', 'Crosswalk']
 META_COLUMNS = ['filename', 'normalized_x', 'normalized_y']
 
@@ -32,6 +36,12 @@ class Samples:
 
 def build_vocabulary(data_dir):
     """Tag names shared across categories (e.g. bumpy) map to one output of the head."""
+    missing = [c for c in CATEGORIES if not os.path.exists(os.path.join(data_dir, c, 'train.csv'))]
+    if missing:
+        raise FileNotFoundError(
+            f'No train.csv for {", ".join(missing)} in {os.path.abspath(data_dir)}. '
+            'Download and unzip the dataset into data/raw, then run prepare_data.py (see README).')
+
     category_tags = {}
     for category in CATEGORIES:
         header = pd.read_csv(os.path.join(data_dir, category, 'train.csv'), nrows=0).columns

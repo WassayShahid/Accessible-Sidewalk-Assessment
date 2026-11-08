@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 from PIL import Image
 
-from dataset import CATEGORIES
+from dataset import CATEGORIES, PROCESSED_DIR, RAW_DIR
 
 CROP_RADIUS = 320
 
@@ -53,8 +53,8 @@ def prepare_split(raw_dir, output_dir, category, split, workers):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--raw-dir', default='data/raw')
-    parser.add_argument('--output-dir', default='data/processed')
+    parser.add_argument('--raw-dir', default=RAW_DIR)
+    parser.add_argument('--output-dir', default=PROCESSED_DIR)
     parser.add_argument('--workers', type=int, default=8)
     args = parser.parse_args(argv)
 

@@ -19,13 +19,25 @@ The smoke test runs the whole pipeline on a tiny fake dataset. It needs no real 
 
 We use the cleaned dataset from [sidewalk-tagger-ai](https://github.com/ProjectSidewalk/sidewalk-tagger-ai), hosted on [Hugging Face](https://huggingface.co/datasets/projectsidewalk/sidewalk-tagger-ai-validated).
 
-The four zips in `Validated/` total about 71 GB, and the images inside are uncropped. Unzip them so you have `data/raw/CurbRamp/crops`, `data/raw/CurbRamp/csv`, and the same for the other three categories, then crop:
+The four zips in `Validated/` total about 71 GB, and the images inside are uncropped. This downloads each zip, unzips it into `data/raw/`, then deletes it. Run it from the repo folder in Git Bash. It resumes if interrupted, and needs about 100 GB free at peak:
+
+```bash
+mkdir -p data/raw
+for name in Crosswalk Obstacle SurfaceProblem CurbRamp; do
+  curl -L -C - -o data/raw/$name.zip "https://huggingface.co/datasets/projectsidewalk/sidewalk-tagger-ai-validated/resolve/6e3a116a3c228dd35bcd72f6e5fb921f6ebb6a50/Validated/$name.zip" &&
+  unzip -q -o data/raw/$name.zip -d data/raw && rm data/raw/$name.zip
+done
+```
+
+The URL is pinned to the commit the paper used. You should end up with `data/raw/CurbRamp/crops`, `data/raw/CurbRamp/csv`, and the same for the other three categories. Then crop:
 
 ```bash
 python prepare_data.py
 ```
 
 This writes 640x640 crops to `data/processed/`, using the same crop as the authors' `crop.py`. Labels near an image edge give a smaller crop. Once it finishes, `data/raw/` can be deleted.
+
+`train.py` and `evaluate.py` read from `data/processed/` inside the repo, whatever folder you run them from.
 
 | Category | Train | Test | Tag columns |
 | --- | --- | --- | --- |

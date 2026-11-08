@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from dataset import CATEGORIES, SidewalkDataset, build_category_masks, build_transform, load_samples
+from dataset import CATEGORIES, PROCESSED_DIR, REPO_DIR, SidewalkDataset, build_category_masks, build_transform, load_samples
 from metrics import BENCHMARK_MIN_SUPPORT, apply_thresholds, collect_predictions, per_tag_metrics, summarize
 from model import load_checkpoint
 
@@ -18,8 +18,8 @@ def print_summary(name, summary):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Evaluate a checkpoint on the test set')
     parser.add_argument('checkpoint')
-    parser.add_argument('--data-dir', default='data/processed')
-    parser.add_argument('--output-dir', default='results')
+    parser.add_argument('--data-dir', default=PROCESSED_DIR)
+    parser.add_argument('--output-dir', default=os.path.join(REPO_DIR, 'results'))
     parser.add_argument('--batch-size', type=int, default=32)
     parser.add_argument('--num-workers', type=int, default=4)
     args = parser.parse_args(argv)
