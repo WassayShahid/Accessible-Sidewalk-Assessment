@@ -19,7 +19,7 @@ def predict_tags(model, checkpoint, image, category, device):
     preprocess = build_transform(checkpoint['backbone'], checkpoint['image_size'])
     image_tensor = preprocess(image.convert('RGB')).unsqueeze(0).to(device)
     with torch.no_grad():
-        probabilities = torch.sigmoid(model(image_tensor))[0].cpu().numpy()
+        probabilities = torch.sigmoid(model(image_tensor, torch.tensor([c], device=device)))[0].cpu().numpy()
 
     predictions = [(tags[t], float(probabilities[t]), bool(probabilities[t] >= thresholds[c, t]))
                    for t in np.flatnonzero(category_masks[c])]

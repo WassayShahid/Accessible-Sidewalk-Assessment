@@ -34,8 +34,9 @@ class Samples:
         return Samples([self.paths[i] for i in indices], self.labels[indices], self.categories[indices])
 
 
-def build_vocabulary(data_dir):
-    """Tag names shared across categories (e.g. bumpy) map to one output of the head."""
+def build_vocabulary(data_dir, exclude_tags=()):
+    """Tag names shared across categories (e.g. bumpy) map to one output of the head.
+    Excluded tags are dropped from every category, so they are neither trained nor scored."""
     missing = [c for c in CATEGORIES if not os.path.exists(os.path.join(data_dir, c, 'train.csv'))]
     if missing:
         raise FileNotFoundError(
@@ -45,7 +46,7 @@ def build_vocabulary(data_dir):
     category_tags = {}
     for category in CATEGORIES:
         header = pd.read_csv(os.path.join(data_dir, category, 'train.csv'), nrows=0).columns
-        category_tags[category] = [name for name in header if name not in META_COLUMNS]
+        category_tags[category] = [name for name in header if name not in META_COLUMNS and name not in exclude_tags]
     tags = sorted({tag for names in category_tags.values() for tag in names})
     return tags, category_tags
 
@@ -109,6 +110,16 @@ class SidewalkDataset(Dataset):
     def __getitem__(self, idx):
         image = Image.open(self.samples.paths[idx]).convert('RGB')
         return self.transform(image), torch.from_numpy(self.samples.labels[idx]), int(self.samples.categories[idx])
+
+
+def category_prevalence(samples, num_categories=len(CATEGORIES)):
+    """prevalence[c, t] is the fraction of category-c images that have tag t."""
+    prevalence = np.zeros((num_categories, samples.labels.shape[1]), dtype=np.float32)
+    for c in range(num_categories):
+        rows = samples.categories == c
+        if rows.any():
+            prevalence[c] = samples.labels[rows].mean(axis=0)
+    return prevalence
 
 
 def compute_pos_weight(samples, category_masks):

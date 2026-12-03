@@ -72,17 +72,45 @@ def build_backbone(name, image_size, pretrained):
     return net, net.num_features
 
 
-class SidewalkTagger(nn.Module):
-    """Shared backbone with one sigmoid output per tag. Outputs logits; masking happens in the loss and at inference."""
+HEADS = ['bias', 'shared', 'separate']
 
-    def __init__(self, backbone, num_tags, image_size=224, pretrained=True):
+
+class SidewalkTagger(nn.Module):
+    """Shared backbone with one sigmoid output per tag. Outputs logits; masking happens in the loss and at inference.
+
+    head='shared':   one output per tag name, used by every category.
+    head='bias':     shared outputs plus a learned bias per (category, tag), so a shared tag like narrow
+                     can have a different base rate for curb ramps (9%) and obstacles (60%).
+    head='separate': a separate output per (category, tag); categories share only the backbone.
+    """
+
+    def __init__(self, backbone, num_tags, image_size=224, pretrained=True, head='bias', num_categories=4):
         super(SidewalkTagger, self).__init__()
         self.backbone, num_features = build_backbone(backbone, image_size, pretrained)
         self.dropout = nn.Dropout(0.25)
-        self.head = nn.Linear(num_features, num_tags)
+        self.head_type = head
+        self.num_categories = num_categories
+        self.head = nn.Linear(num_features, num_tags * num_categories if head == 'separate' else num_tags)
+        if head == 'bias':
+            self.category_bias = nn.Parameter(torch.zeros(num_categories, num_tags))
 
-    def forward(self, x):
-        return self.head(self.dropout(self.backbone(x)))
+    def forward(self, x, categories):
+        logits = self.head(self.dropout(self.backbone(x)))
+        if self.head_type == 'separate':
+            logits = logits.view(len(x), self.num_categories, -1)[torch.arange(len(x), device=x.device), categories]
+        elif self.head_type == 'bias':
+            logits = logits + self.category_bias[categories]
+        return logits
+
+    def init_category_bias(self, prevalence):
+        """Start each (category, tag) at the log-odds of its training rate instead of 0.5."""
+        log_odds = torch.logit(torch.as_tensor(prevalence, dtype=torch.float32).clamp(1e-3, 1 - 1e-3))
+        with torch.no_grad():
+            if self.head_type == 'bias':
+                self.category_bias.copy_(log_odds)
+                self.head.bias.zero_()
+            elif self.head_type == 'separate':
+                self.head.bias.copy_(log_odds.flatten())
 
     def freeze_backbone(self):
         for param in self.backbone.parameters():
@@ -91,7 +119,8 @@ class SidewalkTagger(nn.Module):
 
 def load_checkpoint(path, device):
     checkpoint = torch.load(path, map_location=device)
-    model = SidewalkTagger(checkpoint['backbone'], len(checkpoint['tags']), checkpoint['image_size'], pretrained=False)
+    model = SidewalkTagger(checkpoint['backbone'], len(checkpoint['tags']), checkpoint['image_size'], pretrained=False,
+                           head=checkpoint.get('head', 'shared'))  # checkpoints from before heads existed are shared
     model.load_state_dict(checkpoint['state_dict'])
     model.to(device).eval()
     return model, checkpoint

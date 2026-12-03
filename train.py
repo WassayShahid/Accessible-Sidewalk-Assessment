@@ -6,16 +6,20 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
-from dataset import (PROCESSED_DIR, REPO_DIR, SidewalkDataset, build_category_masks, build_transform, build_vocabulary, compute_pos_weight,
-                     load_samples, rare_tag_sampler, train_val_split)
+from dataset import (PROCESSED_DIR, REPO_DIR, SidewalkDataset, build_category_masks, build_transform, build_vocabulary,
+                     category_prevalence, compute_pos_weight, load_samples, rare_tag_sampler, train_val_split)
 from losses import MaskedBCELoss, MaskedFocalLoss
-from metrics import apply_thresholds, collect_predictions, per_tag_metrics, summarize, tune_thresholds
-from model import SidewalkTagger
+from metrics import (MIN_THRESHOLD, apply_thresholds, collect_predictions, masked_bce, per_tag_metrics, summarize,
+                     tune_thresholds)
+from model import HEADS, SidewalkTagger
 
 
 # The cnn values are the ones from classifier.py.
 CNN_DEFAULTS = {'epochs': 60, 'batch_size': 64, 'image_size': 256, 'lr': 0.01, 'head_lr': 0.01, 'weight_decay': 5e-4}
 PRETRAINED_DEFAULTS = {'epochs': 15, 'batch_size': 32, 'image_size': 224, 'lr': 1e-4, 'head_lr': 1e-3, 'weight_decay': 1e-4}
+
+# Train-only tag: 470 training positives (all from Chicago and Oradell) and none in the test set.
+DEFAULT_EXCLUDED_TAGS = ['tactile-warning']
 
 
 def parse_args(argv=None):
@@ -23,10 +27,16 @@ def parse_args(argv=None):
     parser.add_argument('--data-dir', default=PROCESSED_DIR)
     parser.add_argument('--output-dir', default=os.path.join(REPO_DIR, 'checkpoints'))
     parser.add_argument('--backbone', choices=['cnn', 'resnet50', 'dinov2', 'clip'], default='cnn')
+    parser.add_argument('--head', choices=HEADS, default='bias', help='how outputs are shared across categories')
     parser.add_argument('--loss', choices=['bce', 'weighted_bce', 'focal'], default='bce')
     parser.add_argument('--oversample', action='store_true', help='oversample images with rare tags')
     parser.add_argument('--linear-probe', action='store_true', help='freeze the backbone and train only the head')
     parser.add_argument('--pretrained', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--exclude-tags', nargs='*', default=DEFAULT_EXCLUDED_TAGS,
+                        help='tags to leave out of training and scoring; pass with no values to keep every tag')
+    parser.add_argument('--min-threshold', type=float, default=MIN_THRESHOLD)
+    parser.add_argument('--select-by', choices=['loss', 'macro_f1'], default='loss',
+                        help='validation metric for keeping the best epoch')
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--image-size', type=int, help='cnn needs 256; dinov2 needs a multiple of 14')
@@ -50,7 +60,7 @@ def parse_args(argv=None):
 
 
 def run_name(args):
-    parts = [args.backbone, args.loss]
+    parts = [args.backbone, args.loss, args.head]
     if args.oversample:
         parts.append('oversample')
     if args.linear_probe:
@@ -65,12 +75,13 @@ def build_criterion(args, train_samples, category_masks):
     return MaskedBCELoss(pos_weight)
 
 
-def validate(model, val_loader, device, tags, category_tags, category_masks):
+def validate(model, val_loader, device, tags, category_tags, category_masks, min_threshold):
     probs, labels, categories = collect_predictions(model, val_loader, device)
-    thresholds = tune_thresholds(probs, labels, categories, category_masks)
+    thresholds = tune_thresholds(probs, labels, categories, category_masks, min_threshold)
     predictions = apply_thresholds(probs, categories, thresholds, category_masks)
-    results = per_tag_metrics(predictions, labels, categories, tags, category_tags)
-    return summarize(results), thresholds
+    summary = summarize(per_tag_metrics(predictions, labels, categories, tags, category_tags))
+    summary['loss'] = masked_bce(probs, labels, categories, category_masks)
+    return summary, thresholds
 
 
 def train_model(args):
@@ -79,10 +90,10 @@ def train_model(args):
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    tags, category_tags = build_vocabulary(args.data_dir)
+    tags, category_tags = build_vocabulary(args.data_dir, args.exclude_tags)
     category_masks = build_category_masks(tags, category_tags)
     masks_tensor = torch.from_numpy(category_masks).float().to(device)
-    print(f'{len(tags)} tags in the head')
+    print(f'{len(tags)} tags, {args.head} head' + (f', excluding {", ".join(args.exclude_tags)}' if args.exclude_tags else ''))
 
     samples = load_samples(args.data_dir, 'train', tags, category_tags)
     train_samples, val_samples = train_val_split(samples, seed=args.seed)
@@ -97,12 +108,14 @@ def train_model(args):
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
                             persistent_workers=args.num_workers > 0)
 
-    model = SidewalkTagger(args.backbone, len(tags), args.image_size, args.pretrained).to(device)
+    model = SidewalkTagger(args.backbone, len(tags), args.image_size, args.pretrained, head=args.head).to(device)
+    model.init_category_bias(category_prevalence(train_samples))
     criterion = build_criterion(args, train_samples, category_masks).to(device)
 
     if args.linear_probe:
         model.freeze_backbone()
-    param_groups = [{'params': model.head.parameters(), 'lr': args.head_lr}]
+    head_params = [p for name, p in model.named_parameters() if not name.startswith('backbone.')]
+    param_groups = [{'params': head_params, 'lr': args.head_lr}]
     if not args.linear_probe:
         param_groups.append({'params': model.backbone.parameters(), 'lr': args.lr})
     if args.backbone == 'cnn':
@@ -116,7 +129,7 @@ def train_model(args):
 
     os.makedirs(args.output_dir, exist_ok=True)
     checkpoint_path = os.path.join(args.output_dir, f'{run_name(args)}.pth')
-    best_macro_f1 = -1.0
+    best_score, best_epoch = -np.inf, None
 
     for epoch in range(args.epochs):
         model.train()
@@ -125,36 +138,42 @@ def train_model(args):
         running_loss = 0.0
 
         for inputs, labels, categories in train_loader:
-            inputs, labels = inputs.to(device), labels.to(device)
-            masks = masks_tensor[categories.to(device)]
+            inputs, labels, categories = inputs.to(device), labels.to(device), categories.to(device)
+            masks = masks_tensor[categories]
             optimizer.zero_grad()
             with torch.amp.autocast(device.type, enabled=use_amp):
-                outputs = model(inputs)
+                outputs = model(inputs, categories)
                 loss = criterion(outputs, labels, masks)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             running_loss += loss.item()
 
-        summary, thresholds = validate(model, val_loader, device, tags, category_tags, category_masks)
+        summary, thresholds = validate(model, val_loader, device, tags, category_tags, category_masks, args.min_threshold)
         scheduler.step()
-        print(f"Epoch {epoch+1}/{args.epochs}, Loss: {running_loss/len(train_loader):.4f}, "
+        print(f"Epoch {epoch+1}/{args.epochs}, Loss: {running_loss/len(train_loader):.4f}, Val loss: {summary['loss']:.4f}, "
               f"Val macro F1: {summary['macro_f1']:.4f}, Val micro F1: {summary['micro_f1']:.4f}")
 
-        if summary['macro_f1'] > best_macro_f1:
-            best_macro_f1 = summary['macro_f1']
+        score = -summary['loss'] if args.select_by == 'loss' else summary['macro_f1']
+        if score > best_score:
+            best_score = score
             torch.save({
                 'state_dict': model.state_dict(),
                 'backbone': args.backbone,
+                'head': args.head,
                 'image_size': args.image_size,
                 'tags': tags,
                 'category_tags': category_tags,
+                'excluded_tags': list(args.exclude_tags),
                 'thresholds': thresholds.tolist(),
                 'epoch': epoch + 1,
-                'val_macro_f1': float(best_macro_f1),
+                'select_by': args.select_by,
+                'val_loss': summary['loss'],
+                'val_macro_f1': float(summary['macro_f1']),
             }, checkpoint_path)
+            best_epoch = epoch + 1
 
-    print(f'Best val macro F1: {best_macro_f1:.4f}, saved to {checkpoint_path}')
+    print(f'Best epoch by val {args.select_by}: {best_epoch}, saved to {checkpoint_path}')
     return checkpoint_path
 
 

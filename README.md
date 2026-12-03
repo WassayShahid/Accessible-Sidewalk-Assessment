@@ -67,9 +67,22 @@ python train.py --backbone dinov2 --linear-probe
 python train.py --backbone dinov2
 python train.py --backbone clip --linear-probe
 python train.py --backbone clip
+
+# Head ablation: compare against the default bias head
+python train.py --backbone resnet50 --head shared
+python train.py --backbone resnet50 --head separate
 ```
 
-Each run keeps the epoch with the best validation macro F1 in `checkpoints/`, along with thresholds tuned on the validation set. Lower `--batch-size` if you run out of GPU memory.
+Each run keeps the epoch with the lowest validation loss in `checkpoints/`, along with thresholds tuned on the validation set. Checkpoints are named `<backbone>-<loss>-<head>`, for example `resnet50-bce-bias.pth`. Lower `--batch-size` if you run out of GPU memory.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--head` | `bias` | `shared`: one output per tag name. `bias`: shared outputs plus a learned bias per (category, tag), started at that pair's training rate. `separate`: an output per (category, tag). |
+| `--min-threshold` | `0.3` | Lowest threshold the per-pair tuning may pick |
+| `--select-by` | `loss` | Keep the epoch with the lowest validation BCE (`loss`) or the highest validation macro F1 (`macro_f1`) |
+| `--exclude-tags` | `tactile-warning` | Tags left out of training and scoring. Pass `--exclude-tags` with nothing after it to keep every tag. |
+
+To reproduce the progress-report baseline, run `python train.py --backbone resnet50 --head shared --min-threshold 0.05 --select-by macro_f1 --exclude-tags`.
 
 ## Evaluation and prediction
 
@@ -83,8 +96,14 @@ python predict.py checkpoints/cnn-bce.pth --category CurbRamp --image crop.png
 ## How the model works
 
 - **Unified model:** one shared backbone and one sigmoid output per tag name.
+- **Category bias:** each (category, tag) pair adds its own learned bias to the shared output. A tag shared by two categories can have very different base rates: `narrow` is on 8.9% of training curb ramps but 60.4% of training obstacles.
 - **Category mask:** each image's category decides which tags are valid. The loss ignores invalid tags, and at inference they are forced to zero.
-- **Thresholds:** one threshold per (category, tag) pair, tuned on validation for F1.
+- **Thresholds:** one threshold per (category, tag) pair, tuned on validation for F1, with a floor of 0.3. Rare pairs have only a few validation positives, as few as 2 to 4, so a low threshold fitted to them over-predicts on test.
+- **Epoch selection:** by validation loss rather than tuned macro F1, which is noisy for the same reason.
+
+### Excluded tag
+
+`tactile-warning` has 470 training positives, all from Chicago and Oradell, and none in the test set, so it is excluded by default. It is also not a barrier. With it removed, the head has 45 outputs over 52 category/tag pairs.
 
 ### Number of tags
 
@@ -92,7 +111,7 @@ The proposal says 33 tags, but the dataset CSVs have 53 category/tag columns, wh
 
 33 is how many pairs have at least 10 positives in the test set. So 33 is a reporting cutoff, not the size of the output layer:
 
-- The head has 46 outputs, so shared tags share one output, as the proposal intends.
+- The head has one output per tag name, so shared tags share one output, as the proposal intends. That is 45 with `tactile-warning` excluded.
 - `evaluate.py` scores each (category, tag) pair separately. The `Benchmark` line covers the 33 pairs and is the one to compare with Liu et al. The line below it covers every pair with a test positive.
 
 Four outputs can't learn anything because their tags have no positives in the training set: `parallel-lines`, `level-with-sidewalk`, `no-pedestrian-priority` and `too-close-to-traffic`. None of the four is in the 33.
@@ -111,6 +130,19 @@ Four outputs can't learn anything because their tags have no positives in the tr
 | CIFAR-10 normalisation, inconsistent between train and predict | Normalisation matched to each backbone, shared by train and predict |
 
 The `cnn` run keeps the settings from `classifier.py`: 256x256 input, 60 epochs, batch size 64, learning rate 0.01, weight decay 5e-4, `CosineAnnealingLR`, dropout of 0.25. The file picker carries over too.
+
+## Results so far
+
+Progress-report baselines: plain BCE, shared head, thresholds from 0.05, epoch chosen by validation macro F1, all 46 tags.
+
+| Metric | CNN (scratch) | ResNet-50 |
+| --- | --- | --- |
+| Macro F1, 33 benchmark pairs | 0.362 | 0.479 |
+| Micro F1, 33 pairs | 0.484 | 0.585 |
+| Micro precision / recall, 33 pairs | 0.40 / 0.61 | 0.51 / 0.68 |
+| Macro F1, curb ramps | 0.250 | 0.299 |
+
+Across the 33 pairs, tags whose training rate is far above their test rate over-predict the most (Spearman 0.63 for ResNet-50). For example, `bumpy` is on 22.5% of training surface problems but only 6.7% of test ones, and gives 631 false positives against 77 true positives. On crosswalks, where `bumpy` has a similar rate in both splits, it gives 27 false positives against 21 true positives.
 
 ## Not implemented
 

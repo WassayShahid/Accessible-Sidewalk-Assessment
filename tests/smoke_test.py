@@ -16,9 +16,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import evaluate
 import prepare_data
 import train
-from dataset import CATEGORIES, build_category_masks, build_vocabulary, compute_pos_weight, load_samples
+from dataset import (CATEGORIES, build_category_masks, build_vocabulary, category_prevalence, compute_pos_weight,
+                     load_samples)
 from losses import MaskedBCELoss, MaskedFocalLoss
-from metrics import apply_thresholds, per_tag_metrics, summarize, tune_thresholds
+from metrics import apply_thresholds, masked_bce, per_tag_metrics, summarize, tune_thresholds
 from model import ConvNeuralNet, SidewalkTagger, load_checkpoint
 from predict import predict_tags
 
@@ -71,6 +72,16 @@ def test_vocabulary(data_dir):
     assert not (samples.labels * ~masks[samples.categories]).any()
     assert compute_pos_weight(samples, masks).shape == (6,)
 
+    prevalence = category_prevalence(samples)
+    curb_ramps = samples.categories == CATEGORIES.index('CurbRamp')
+    assert prevalence.shape == (4, 6)
+    assert prevalence[0, tags.index('steep')] == samples.labels[curb_ramps, tags.index('steep')].mean()
+
+    # steep only exists for curb ramps, so excluding it removes the output; narrow survives in both categories
+    tags, category_tags = build_vocabulary(data_dir, exclude_tags=['steep'])
+    assert 'steep' not in tags and category_tags['CurbRamp'] == ['narrow']
+    assert load_samples(data_dir, 'train', tags, category_tags).labels.shape == (48, 5)
+
 
 def test_losses_ignore_invalid_tags():
     labels = torch.tensor([[1.0, 0.0, 0.0]])
@@ -90,8 +101,12 @@ def test_metrics():
     probs = np.array([[0.9, 0.9], [0.1, 0.9], [0.4, 0.9], [0.8, 0.9]], dtype=np.float32)
 
     thresholds = tune_thresholds(probs, labels, categories, masks)
-    assert 0.1 < thresholds[0, 0] <= 0.4
+    assert 0.3 <= thresholds[0, 0] <= 0.4  # anything in (0.1, 0.4] is perfect, but the floor is 0.3
     assert thresholds[2, 0] == 0.5  # no positives
+    assert np.isclose(tune_thresholds(probs, labels, categories, masks, min_threshold=0.05)[0, 0], 0.15)
+
+    # only the valid tag counts: -(log 0.9 + log 0.9 + log 0.4) / 3 for curb ramps, and nothing for the crosswalk
+    assert np.isclose(masked_bce(probs[:3], labels[:3], categories[:3], masks), -np.log([0.9, 0.9, 0.4]).mean())
 
     predictions = apply_thresholds(probs, categories, thresholds, masks)
     assert not predictions[:, 1].any()  # b is invalid for these categories, even at 0.9
@@ -110,7 +125,39 @@ def test_backbones():
     for backbone, size in (('cnn', 256), ('resnet50', 224), ('dinov2', 224), ('clip', 224)):
         model = SidewalkTagger(backbone, 6, size, pretrained=False).eval()
         with torch.no_grad():
-            assert model(torch.zeros(1, 3, size, size)).shape == (1, 6)
+            assert model(torch.zeros(1, 3, size, size), torch.tensor([0])).shape == (1, 6)
+
+
+def test_heads(tmp):
+    torch.manual_seed(0)
+    x = torch.randn(3, 3, 64, 64)
+    categories = torch.tensor([0, 2, 2])
+    prevalence = np.full((4, 6), 0.5, dtype=np.float32)
+    prevalence[2, 1] = 0.9
+
+    shared = SidewalkTagger('resnet50', 6, 64, pretrained=False, head='shared').eval()
+    with torch.no_grad():
+        features = shared.backbone(x)
+        assert torch.allclose(shared(x, categories), shared.head(features))
+
+        bias = SidewalkTagger('resnet50', 6, 64, pretrained=False, head='bias').eval()
+        bias.init_category_bias(prevalence)
+        assert torch.isclose(bias.category_bias[2, 1], torch.logit(torch.tensor(0.9)))
+        assert torch.allclose(bias(x, categories), bias.head(bias.backbone(x)) + bias.category_bias[categories])
+
+        separate = SidewalkTagger('resnet50', 6, 64, pretrained=False, head='separate').eval()
+        separate.init_category_bias(prevalence)
+        assert separate.head.out_features == 24
+        everything = separate.head(separate.backbone(x)).view(3, 4, 6)
+        out = separate(x, categories)
+        assert torch.allclose(out[0], everything[0, 0]) and torch.allclose(out[2], everything[2, 2])
+
+    # a checkpoint saved before heads existed has no 'head' key and loads as shared
+    path = os.path.join(tmp, 'old.pth')
+    torch.save({'state_dict': shared.state_dict(), 'backbone': 'resnet50', 'image_size': 64,
+                'tags': list('abcdef'), 'category_tags': {}, 'thresholds': []}, path)
+    model, _ = load_checkpoint(path, torch.device('cpu'))
+    assert model.head_type == 'shared'
 
 
 def test_cnn_defaults(tmp, data_dir):
@@ -120,7 +167,7 @@ def test_cnn_defaults(tmp, data_dir):
     assert (args.epochs, args.batch_size, args.image_size, args.lr, args.weight_decay) == (60, 64, 256, 0.01, 5e-4)
 
     path = train.main(argv + ['--epochs', '1', '--batch-size', '4'])
-    assert os.path.basename(path) == 'cnn-bce.pth'
+    assert os.path.basename(path) == 'cnn-bce-bias.pth'
     model, checkpoint = load_checkpoint(path, torch.device('cpu'))
     assert checkpoint['image_size'] == 256 and isinstance(model.backbone, ConvNeuralNet)
 
@@ -130,14 +177,17 @@ def test_end_to_end(tmp, data_dir):
               '--backbone', 'resnet50', '--epochs', '1', '--batch-size', '4', '--image-size', '64',
               '--num-workers', '0']
 
-    train.main(common + ['--loss', 'weighted_bce'])
+    for head in ('shared', 'separate'):
+        checkpoint = torch.load(train.main(common + ['--loss', 'weighted_bce', '--head', head, '--select-by', 'macro_f1']))
+        assert checkpoint['head'] == head and checkpoint['select_by'] == 'macro_f1'
 
     probe_path = train.main(common + ['--loss', 'focal', '--oversample', '--linear-probe'])
-    assert os.path.basename(probe_path) == 'resnet50-focal-oversample-linear.pth'
+    assert os.path.basename(probe_path) == 'resnet50-focal-bias-oversample-linear.pth'
+    assert torch.load(probe_path)['excluded_tags'] == ['tactile-warning']
 
     evaluate.main([probe_path, '--data-dir', data_dir, '--output-dir', os.path.join(tmp, 'results'),
                    '--batch-size', '4', '--num-workers', '0'])
-    results = pd.read_csv(os.path.join(tmp, 'results', 'resnet50-focal-oversample-linear.csv'))
+    results = pd.read_csv(os.path.join(tmp, 'results', 'resnet50-focal-bias-oversample-linear.csv'))
     assert len(results) == 8
 
     device = torch.device('cpu')
@@ -155,7 +205,7 @@ def test_linear_probe_freezes_backbone(tmp, data_dir):
     model = SidewalkTagger('resnet50', 6, 64, pretrained=False)
     model.freeze_backbone()
     assert not any(p.requires_grad for p in model.backbone.parameters())
-    assert all(p.requires_grad for p in model.head.parameters())
+    assert all(p.requires_grad for p in model.head.parameters()) and model.category_bias.requires_grad
 
     checkpoint = torch.load(train.train_model(args))
     for name in ('backbone.bn1.running_mean', 'backbone.layer4.1.bn2.num_batches_tracked'):
@@ -174,6 +224,7 @@ def main():
         test_losses_ignore_invalid_tags()
         test_metrics()
         test_backbones()
+        test_heads(tmp)
         test_cnn_defaults(tmp, data_dir)
         test_end_to_end(tmp, data_dir)
         test_linear_probe_freezes_backbone(tmp, data_dir)

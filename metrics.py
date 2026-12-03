@@ -8,13 +8,17 @@ from dataset import CATEGORIES
 # On the validated test set this leaves the 33 category/tag pairs in the paper.
 BENCHMARK_MIN_SUPPORT = 10
 
+# Lowest threshold the tuning may pick. Rare pairs have only a handful of validation positives, and a low
+# threshold fitted to them over-predicts on test. Liu et al. use the same floor.
+MIN_THRESHOLD = 0.3
+
 
 def collect_predictions(model, dataloader, device):
     model.eval()
     all_probs, all_labels, all_categories = [], [], []
     with torch.no_grad():
         for images, labels, categories in dataloader:
-            logits = model(images.to(device))
+            logits = model(images.to(device), categories.to(device))
             all_probs.append(torch.sigmoid(logits).cpu().numpy())
             all_labels.append(labels.numpy())
             all_categories.append(categories.numpy())
@@ -26,10 +30,18 @@ def f1_score(tp, fp, fn):
     return 2 * tp / denominator if denominator else 0.0
 
 
-def tune_thresholds(probs, labels, categories, category_masks):
+def masked_bce(probs, labels, categories, category_masks):
+    """Plain BCE over valid tags, whatever loss was trained with, so runs can be compared and selected on it."""
+    probs = np.clip(probs, 1e-7, 1 - 1e-7)
+    loss = -(labels * np.log(probs) + (1 - labels) * np.log(1 - probs))
+    masks = category_masks[categories]
+    return float((loss * masks).sum() / max(masks.sum(), 1))
+
+
+def tune_thresholds(probs, labels, categories, category_masks, min_threshold=MIN_THRESHOLD):
     """Pick the F1-maximising threshold per (category, tag) pair. Pairs with no positives keep 0.5."""
     thresholds = np.full(category_masks.shape, 0.5)
-    candidates = np.arange(0.05, 0.96, 0.05)
+    candidates = np.arange(min_threshold, 0.951, 0.05)
     for c in range(len(CATEGORIES)):
         rows = categories == c
         for t in np.flatnonzero(category_masks[c]):
