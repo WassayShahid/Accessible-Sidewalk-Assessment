@@ -1,5 +1,6 @@
 import argparse
 import os
+import time
 
 import numpy as np
 import torch
@@ -45,6 +46,8 @@ def parse_args(argv=None):
     parser.add_argument('--weight-decay', type=float)
     parser.add_argument('--num-workers', type=int, default=4)
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--resume', action='store_true',
+                        help='continue from <run>-last.pth in --output-dir if it exists, e.g. after a Colab disconnect')
     args = parser.parse_args(argv)
 
     defaults = CNN_DEFAULTS if args.backbone == 'cnn' else PRETRAINED_DEFAULTS
@@ -129,9 +132,21 @@ def train_model(args):
 
     os.makedirs(args.output_dir, exist_ok=True)
     checkpoint_path = os.path.join(args.output_dir, f'{run_name(args)}.pth')
+    last_path = os.path.join(args.output_dir, f'{run_name(args)}-last.pth')
     best_score, best_epoch = -np.inf, None
+    start_epoch = 0
 
-    for epoch in range(args.epochs):
+    if args.resume and os.path.exists(last_path):
+        state = torch.load(last_path, map_location=device)
+        model.load_state_dict(state['state_dict'])
+        optimizer.load_state_dict(state['optimizer'])
+        scheduler.load_state_dict(state['scheduler'])
+        scaler.load_state_dict(state['scaler'])
+        start_epoch, best_score, best_epoch = state['epoch'], state['best_score'], state['best_epoch']
+        print(f'Resuming from {last_path}: {start_epoch} of {args.epochs} epochs done, best so far epoch {best_epoch}')
+
+    for epoch in range(start_epoch, args.epochs):
+        epoch_start = time.time()
         model.train()
         if args.linear_probe:
             model.backbone.eval()  # keeps BatchNorm statistics frozen too
@@ -152,7 +167,8 @@ def train_model(args):
         summary, thresholds = validate(model, val_loader, device, tags, category_tags, category_masks, args.min_threshold)
         scheduler.step()
         print(f"Epoch {epoch+1}/{args.epochs}, Loss: {running_loss/len(train_loader):.4f}, Val loss: {summary['loss']:.4f}, "
-              f"Val macro F1: {summary['macro_f1']:.4f}, Val micro F1: {summary['micro_f1']:.4f}")
+              f"Val macro F1: {summary['macro_f1']:.4f}, Val micro F1: {summary['micro_f1']:.4f}, "
+              f"{time.time() - epoch_start:.0f}s", flush=True)
 
         score = -summary['loss'] if args.select_by == 'loss' else summary['macro_f1']
         if score > best_score:
@@ -172,6 +188,19 @@ def train_model(args):
                 'val_macro_f1': float(summary['macro_f1']),
             }, checkpoint_path)
             best_epoch = epoch + 1
+
+        if args.resume:
+            # Written to a temporary file first so a disconnect mid-save can't corrupt it.
+            torch.save({
+                'state_dict': model.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'scheduler': scheduler.state_dict(),
+                'scaler': scaler.state_dict(),
+                'epoch': epoch + 1,
+                'best_score': float(best_score),
+                'best_epoch': best_epoch,
+            }, last_path + '.tmp')
+            os.replace(last_path + '.tmp', last_path)
 
     print(f'Best epoch by val {args.select_by}: {best_epoch}, saved to {checkpoint_path}')
     return checkpoint_path
