@@ -14,12 +14,18 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import aggregate
+import analyze
 import evaluate
+import extract_features
+import gradcam
 import prepare_data
+import run_experiment
 import train
-from dataset import (CATEGORIES, build_category_masks, build_vocabulary, category_prevalence, compute_pos_weight,
+import train_head
+from dataset import (CATEGORIES, build_category_masks, build_vocabulary, category_prevalence, compute_pos_weight, make_split,
                      load_samples)
-from losses import MaskedBCELoss, MaskedFocalLoss
+from losses import MaskedAsymmetricLoss, MaskedBCELoss, MaskedFocalLoss
 from metrics import apply_thresholds, masked_bce, per_tag_metrics, summarize, tune_thresholds
 from model import ConvNeuralNet, SidewalkTagger, load_checkpoint
 from predict import predict_tags
@@ -85,13 +91,13 @@ def test_resume(tmp, data_dir):
     common = ['--data-dir', data_dir, '--output-dir', output_dir, '--no-pretrained', '--backbone', 'resnet50',
               '--batch-size', '4', '--image-size', '64', '--num-workers', '0', '--resume']
     train.main(common + ['--epochs', '1'])
-    last_path = os.path.join(output_dir, 'resnet50-bce-bias-last.pth')
+    last_path = os.path.join(output_dir, 'resnet50-bce-bias-64px-last.pth')
     assert torch.load(last_path)['epoch'] == 1
     train.main(common + ['--epochs', '2'])
     assert torch.load(last_path)['epoch'] == 2
     train.main(common + ['--epochs', '2'])  # already finished: trains nothing
     assert torch.load(last_path)['epoch'] == 2
-    assert os.path.exists(os.path.join(output_dir, 'resnet50-bce-bias.pth'))
+    assert os.path.exists(os.path.join(output_dir, 'resnet50-bce-bias-64px.pth'))
 
 
 def test_vocabulary(data_dir):
@@ -122,7 +128,7 @@ def test_vocabulary(data_dir):
 def test_losses_ignore_invalid_tags():
     labels = torch.tensor([[1.0, 0.0, 0.0]])
     masks = torch.tensor([[1.0, 1.0, 0.0]])
-    for criterion in (MaskedBCELoss(), MaskedBCELoss(torch.ones(3)), MaskedFocalLoss()):
+    for criterion in (MaskedBCELoss(), MaskedBCELoss(torch.ones(3)), MaskedFocalLoss(), MaskedAsymmetricLoss()):
         logits = torch.tensor([[0.5, -0.5, 9.0]], requires_grad=True)
         criterion(logits, labels, masks).backward()
         assert logits.grad[0, 2] == 0 and logits.grad[0, 0] != 0
@@ -218,12 +224,12 @@ def test_end_to_end(tmp, data_dir):
         assert checkpoint['head'] == head and checkpoint['select_by'] == 'macro_f1'
 
     probe_path = train.main(common + ['--loss', 'focal', '--oversample', '--linear-probe'])
-    assert os.path.basename(probe_path) == 'resnet50-focal-bias-oversample-linear.pth'
+    assert os.path.basename(probe_path) == 'resnet50-focal-bias-oversample-linear-64px.pth'
     assert torch.load(probe_path)['excluded_tags'] == ['tactile-warning']
 
     evaluate.main([probe_path, '--data-dir', data_dir, '--output-dir', os.path.join(tmp, 'results'),
                    '--batch-size', '4', '--num-workers', '0'])
-    results = pd.read_csv(os.path.join(tmp, 'results', 'resnet50-focal-bias-oversample-linear.csv'))
+    results = pd.read_csv(os.path.join(tmp, 'results', 'resnet50-focal-bias-oversample-linear-64px.csv'))
     assert len(results) == 8
 
     device = torch.device('cpu')
@@ -231,6 +237,105 @@ def test_end_to_end(tmp, data_dir):
     image = Image.new('RGB', (640, 640))
     predictions = predict_tags(model, checkpoint, image, 'Crosswalk', device)
     assert {tag for tag, _, _ in predictions} == {'bumpy', 'paint-fading'}
+
+
+def test_asymmetric_loss():
+    criterion = MaskedAsymmetricLoss()
+    masks = torch.ones(1, 2)
+    # An easy negative (probability below the 0.05 clip) costs nothing; a confident wrong negative does.
+    easy = criterion(torch.tensor([[-5.0, 0.0]]), torch.tensor([[0.0, 1.0]]), torch.tensor([[1.0, 0.0]]))
+    assert easy == 0
+    assert criterion(torch.tensor([[5.0, 0.0]]), torch.tensor([[0.0, 1.0]]), masks) > 0
+
+
+def test_splits(data_dir):
+    tags, category_tags = build_vocabulary(data_dir)
+    train_samples = load_samples(data_dir, 'train', tags, category_tags)
+    test_samples = load_samples(data_dir, 'test', tags, category_tags)
+    assert make_split(train_samples, test_samples)[1].paths == test_samples.paths
+
+    seen = []
+    for fold in range(4):
+        train_part, test_part = make_split(train_samples, test_samples, 'pooled', fold, num_folds=4)
+        assert len(train_part) + len(test_part) == 64 and not set(train_part.paths) & set(test_part.paths)
+        assert set(test_part.categories) == {0, 1, 2, 3}  # stratified by category
+        seen += test_part.paths
+    assert sorted(seen) == sorted(train_samples.paths + test_samples.paths)  # every image is tested exactly once
+
+
+def test_run_names():
+    def name(*extra):
+        return train.run_name(train.parse_args(['--backbone', 'resnet50', *extra]))
+    assert name() == 'resnet50-bce-bias'
+    assert name('--seed', '3') == 'resnet50-bce-bias-seed3'
+    assert name('--split-mode', 'pooled', '--fold', '2') == 'resnet50-bce-bias-pooled-fold2'
+    assert name('--image-size', '448', '--loss', 'asl') == 'resnet50-asl-bias-448px'
+    assert name('--weight-decay', '0.01') == 'resnet50-bce-bias-wd0.01'
+    assert name('--head-weight-decay', '0') == 'resnet50-bce-bias-wd0.0001-hwd0'
+    args = train.parse_args(['--backbone', 'dinov2'])
+    assert args.lr == 1e-5 and args.head_lr == 1e-3
+
+
+def test_phase2_tools(tmp, data_dir):
+    """run_experiment over seeds and pooled folds, aggregate, the three analyses and Grad-CAM."""
+    checkpoints, results = os.path.join(tmp, 'exp-checkpoints'), os.path.join(tmp, 'exp-results')
+    common = ['--data-dir', data_dir, '--checkpoint-dir', checkpoints, '--results-dir', results, '--num-workers', '0']
+    model_args = ['--', '--backbone', 'resnet50', '--no-pretrained', '--epochs', '1', '--batch-size', '4',
+                  '--image-size', '64', '--accumulate', '2']
+    run_experiment.main(common + ['--seeds', '0', '1'] + model_args)
+    run_experiment.main(common + ['--seeds', '0', '1'] + model_args)  # second time: everything is skipped
+    run_experiment.main(common + ['--folds', '0', '1', '--num-folds', '4'] + model_args)
+
+    table = aggregate.main([results])
+    assert table.loc['resnet50-bce-bias-64px', 'runs'] == 2
+    assert table.loc['resnet50-bce-bias-64px-pooled', 'runs'] == 2
+    assert not os.path.exists(os.path.join(checkpoints, 'resnet50-bce-bias-64px-seed1-last.pth'))
+    assert os.path.exists(os.path.join(results, 'aggregate_per_tag.csv'))
+
+    predictions = os.path.join(results, 'resnet50-bce-bias-64px-seed1-predictions.csv')
+    frame = pd.read_csv(predictions)
+    assert len(frame) == 16 and {'path', 'category', 'city', 'prob:narrow', 'pred:narrow', 'true:narrow'} <= set(frame.columns)
+    analyze.main(['errors', predictions])
+    analyze.main(['shift', predictions, '--data-dir', data_dir])
+    checkpoint = os.path.join(checkpoints, 'resnet50-bce-bias-64px-seed1.pth')
+    analyze.main(['weights', checkpoint, '--data-dir', data_dir])
+    for suffix in ('confusions.csv', 'misses.csv', 'exact-match.csv', 'cities.csv', 'shift.csv'):
+        assert os.path.exists(predictions.replace('predictions.csv', suffix)), suffix
+    assert os.path.exists(checkpoint.replace('.pth', '-weights.csv'))
+
+    surface = frame[frame['category'] == 'SurfaceProblem']
+    kind = 'tp' if ((surface['pred:cracks'] == 1) & (surface['true:cracks'] == 1)).any() else \
+        'fp' if ((surface['pred:cracks'] == 1) & (surface['true:cracks'] == 0)).any() else 'fn'
+    output = os.path.join(tmp, 'gradcam.png')
+    gradcam.main([checkpoint, predictions, '--category', 'SurfaceProblem', '--tag', 'cracks', '--kind', kind,
+                  '--count', '2', '--data-dir', data_dir, '--output', output])
+    if ((surface['pred:cracks'] == 1) | (surface['true:cracks'] == 1)).any():
+        assert os.path.exists(output)
+
+    # Grad-CAM also has to find a layer in the CNN and the transformers.
+    for backbone, size in (('cnn', 256), ('dinov2', 224), ('clip', 224)):
+        model = SidewalkTagger(backbone, 6, size, pretrained=False).eval()
+        cam, probability = gradcam.gradcam(model, torch.randn(1, 3, size, size), 1, 0)
+        assert cam.dim() == 2 and cam.max() <= 1 and 0 <= probability <= 1, backbone
+
+
+def test_feature_sweep(tmp, data_dir):
+    features_dir, results = os.path.join(tmp, 'features'), os.path.join(tmp, 'sweep-results')
+    extract_features.main(['--backbone', 'resnet50', '--image-size', '64', '--no-pretrained', '--data-dir', data_dir,
+                           '--output-dir', features_dir, '--batch-size', '8', '--num-workers', '0'])
+    features = os.path.join(features_dir, 'resnet50-64.npz')
+    sweep = ['--heads', 'bias', 'separate', '--losses', 'bce', 'asl', '--weight-decays', '0', '0.01',
+             '--seeds', '0', '--epochs', '2', '--batch-size', '16', '--results-dir', results]
+    train_head.main([features] + sweep + ['--oversample', 'no', 'yes'])
+    output = os.path.join(results, 'head_sweep-resnet50-64.csv')
+    assert len(pd.read_csv(output)) == 16
+    train_head.main([features] + sweep)  # already done: nothing is added
+    assert len(pd.read_csv(output)) == 16
+    train_head.main([features, '--folds', '0', '1', '--num-folds', '4', '--seeds', '0', '--epochs', '2',
+                     '--results-dir', results])
+    rows = pd.read_csv(output)
+    assert len(rows) == 18 and (rows['split_mode'] == 'pooled').sum() == 2
+    assert os.path.exists(output.replace('.csv', '-summary.csv'))
 
 
 def test_linear_probe_freezes_backbone(tmp, data_dir):
@@ -266,6 +371,11 @@ def main():
         test_end_to_end(tmp, data_dir)
         test_linear_probe_freezes_backbone(tmp, data_dir)
         test_resume(tmp, jpeg_dir)
+        test_asymmetric_loss()
+        test_splits(data_dir)
+        test_run_names()
+        test_phase2_tools(tmp, data_dir)
+        test_feature_sweep(tmp, data_dir)
     print('\nAll checks passed.')
 
 

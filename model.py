@@ -59,8 +59,11 @@ class ConvNeuralNet(nn.Module):
         return F.relu(self.fc1_bn(self.fc1(x)))
 
 
-def build_backbone(name, image_size, pretrained):
-    """Returns the backbone with its classifier removed, plus its feature size."""
+def build_backbone(name, image_size, pretrained, feature_dim=None):
+    """Returns the backbone with its classifier removed, plus its feature size.
+    name='none' takes cached features as input (train_head.py), so feature_dim must be given."""
+    if name == 'none':
+        return nn.Identity(), feature_dim
     if name == 'cnn':
         return ConvNeuralNet(), 1024
     if name == 'resnet50':
@@ -84,9 +87,10 @@ class SidewalkTagger(nn.Module):
     head='separate': a separate output per (category, tag); categories share only the backbone.
     """
 
-    def __init__(self, backbone, num_tags, image_size=224, pretrained=True, head='bias', num_categories=4):
+    def __init__(self, backbone, num_tags, image_size=224, pretrained=True, head='bias', num_categories=4,
+                 feature_dim=None):
         super(SidewalkTagger, self).__init__()
-        self.backbone, num_features = build_backbone(backbone, image_size, pretrained)
+        self.backbone, num_features = build_backbone(backbone, image_size, pretrained, feature_dim)
         self.dropout = nn.Dropout(0.25)
         self.head_type = head
         self.num_categories = num_categories
@@ -115,6 +119,30 @@ class SidewalkTagger(nn.Module):
     def freeze_backbone(self):
         for param in self.backbone.parameters():
             param.requires_grad = False
+
+
+def head_param_groups(model, lr, weight_decay):
+    """Weight decay applies to the head's weight matrix only. Decaying the biases would pull every tag's base
+    rate toward 50%, which hurts rare tags most."""
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if name.startswith('backbone.') or not param.requires_grad:
+            continue
+        (decay if name == 'head.weight' else no_decay).append(param)
+    return [{'params': decay, 'lr': lr, 'weight_decay': weight_decay},
+            {'params': no_decay, 'lr': lr, 'weight_decay': 0.0}]
+
+
+def gradcam_layer(model):
+    """The layer whose activations Grad-CAM weights: a late convolutional stage, or the last transformer block."""
+    backbone = model.backbone
+    if isinstance(backbone, ConvNeuralNet):
+        return backbone.conv5  # 16x16 at a 256 input; later layers are down to 2x2, too coarse to show anything
+    if hasattr(backbone, 'layer4'):
+        return backbone.layer4
+    if hasattr(backbone, 'blocks'):
+        return backbone.blocks[-1]
+    raise ValueError('No Grad-CAM layer for this backbone')
 
 
 def load_checkpoint(path, device):

@@ -7,20 +7,25 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
-from dataset import (PROCESSED_DIR, REPO_DIR, SidewalkDataset, build_category_masks, build_transform, build_vocabulary,
-                     category_prevalence, compute_pos_weight, load_samples, rare_tag_sampler, train_val_split)
-from losses import MaskedBCELoss, MaskedFocalLoss
+from dataset import (PROCESSED_DIR, REPO_DIR, SPLIT_MODES, SidewalkDataset, build_category_masks, build_transform,
+                     build_vocabulary, category_prevalence, compute_pos_weight, load_split, rare_tag_sampler,
+                     train_val_split)
+from losses import LOSSES, build_criterion
 from metrics import (MIN_THRESHOLD, apply_thresholds, collect_predictions, masked_bce, per_tag_metrics, summarize,
                      tune_thresholds)
-from model import HEADS, SidewalkTagger
+from model import HEADS, SidewalkTagger, head_param_groups
 
 
 # The cnn values are the ones from classifier.py.
 CNN_DEFAULTS = {'epochs': 60, 'batch_size': 64, 'image_size': 256, 'lr': 0.01, 'head_lr': 0.01, 'weight_decay': 5e-4}
-PRETRAINED_DEFAULTS = {'epochs': 15, 'batch_size': 32, 'image_size': 224, 'lr': 1e-4, 'head_lr': 1e-3, 'weight_decay': 1e-4}
+RESNET_DEFAULTS = {'epochs': 15, 'batch_size': 32, 'image_size': 224, 'lr': 1e-4, 'head_lr': 1e-3, 'weight_decay': 1e-4}
+# Fully fine-tuned ViTs need a lower backbone learning rate than ResNet-50, or they lose their pretrained features.
+VIT_DEFAULTS = {'epochs': 15, 'batch_size': 32, 'image_size': 224, 'lr': 1e-5, 'head_lr': 1e-3, 'weight_decay': 1e-4}
+BACKBONE_DEFAULTS = {'cnn': CNN_DEFAULTS, 'resnet50': RESNET_DEFAULTS, 'dinov2': VIT_DEFAULTS, 'clip': VIT_DEFAULTS}
 
 # Train-only tag: 470 training positives (all from Chicago and Oradell) and none in the test set.
 DEFAULT_EXCLUDED_TAGS = ['tactile-warning']
+DEFAULT_SEED = 42
 
 
 def parse_args(argv=None):
@@ -29,7 +34,7 @@ def parse_args(argv=None):
     parser.add_argument('--output-dir', default=os.path.join(REPO_DIR, 'checkpoints'))
     parser.add_argument('--backbone', choices=['cnn', 'resnet50', 'dinov2', 'clip'], default='cnn')
     parser.add_argument('--head', choices=HEADS, default='bias', help='how outputs are shared across categories')
-    parser.add_argument('--loss', choices=['bce', 'weighted_bce', 'focal'], default='bce')
+    parser.add_argument('--loss', choices=LOSSES, default='bce')
     parser.add_argument('--oversample', action='store_true', help='oversample images with rare tags')
     parser.add_argument('--linear-probe', action='store_true', help='freeze the backbone and train only the head')
     parser.add_argument('--pretrained', action=argparse.BooleanOptionalAction, default=True)
@@ -38,44 +43,67 @@ def parse_args(argv=None):
     parser.add_argument('--min-threshold', type=float, default=MIN_THRESHOLD)
     parser.add_argument('--select-by', choices=['loss', 'macro_f1'], default='loss',
                         help='validation metric for keeping the best epoch')
+    parser.add_argument('--split-mode', choices=SPLIT_MODES, default='official',
+                        help='official train/test split, or pooled train+test with --fold as the test set')
+    parser.add_argument('--fold', type=int, default=0, help='test fold for --split-mode pooled')
+    parser.add_argument('--num-folds', type=int, default=5)
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--batch-size', type=int)
-    parser.add_argument('--image-size', type=int, help='cnn needs 256; dinov2 needs a multiple of 14')
+    parser.add_argument('--accumulate', type=int, default=1,
+                        help='gradient accumulation steps; e.g. --batch-size 16 --accumulate 2 acts like batch 32')
+    parser.add_argument('--image-size', type=int, help='cnn needs 256; dinov2 needs a multiple of 14 (224, 448)')
     parser.add_argument('--lr', type=float, help='backbone learning rate')
     parser.add_argument('--head-lr', type=float)
-    parser.add_argument('--weight-decay', type=float)
+    parser.add_argument('--weight-decay', type=float, help='backbone weight decay')
+    parser.add_argument('--head-weight-decay', type=float, help='weight decay on the head weights; defaults to --weight-decay')
     parser.add_argument('--num-workers', type=int, default=4)
-    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--seed', type=int, default=DEFAULT_SEED, help='changes the validation split and initialisation')
     parser.add_argument('--resume', action='store_true',
                         help='continue from <run>-last.pth in --output-dir if it exists, e.g. after a Colab disconnect')
     args = parser.parse_args(argv)
 
-    defaults = CNN_DEFAULTS if args.backbone == 'cnn' else PRETRAINED_DEFAULTS
-    for name, value in defaults.items():
+    for name, value in BACKBONE_DEFAULTS[args.backbone].items():
         if getattr(args, name) is None:
             setattr(args, name, value)
+    if args.head_weight_decay is None:
+        args.head_weight_decay = args.weight_decay
 
     if args.backbone == 'cnn' and args.image_size != 256:
         parser.error('--backbone cnn needs --image-size 256')
     if args.backbone == 'cnn' and args.linear_probe:
         parser.error('--linear-probe needs a pretrained backbone; cnn starts from random weights')
+    if args.backbone == 'dinov2' and args.image_size % 14:
+        parser.error('--backbone dinov2 needs an --image-size that is a multiple of 14, e.g. 224 or 448')
+    if args.accumulate < 1:
+        parser.error('--accumulate must be at least 1')
     return args
 
 
-def run_name(args):
+def config_name(args):
+    """Names the experimental setting, without the seed or fold, so replicates can be grouped."""
+    defaults = BACKBONE_DEFAULTS[args.backbone]
     parts = [args.backbone, args.loss, args.head]
     if args.oversample:
         parts.append('oversample')
     if args.linear_probe:
         parts.append('linear')
+    if args.image_size != defaults['image_size']:
+        parts.append(f'{args.image_size}px')
+    if args.weight_decay != defaults['weight_decay'] or args.head_weight_decay != args.weight_decay:
+        parts.append(f'wd{args.weight_decay:g}' + ('' if args.head_weight_decay == args.weight_decay
+                                                    else f'-hwd{args.head_weight_decay:g}'))
+    if args.split_mode == 'pooled':
+        parts.append('pooled')
     return '-'.join(parts)
 
 
-def build_criterion(args, train_samples, category_masks):
-    if args.loss == 'focal':
-        return MaskedFocalLoss()
-    pos_weight = compute_pos_weight(train_samples, category_masks) if args.loss == 'weighted_bce' else None
-    return MaskedBCELoss(pos_weight)
+def run_name(args):
+    parts = [config_name(args)]
+    if args.split_mode == 'pooled':
+        parts.append(f'fold{args.fold}')
+    if args.seed != DEFAULT_SEED:
+        parts.append(f'seed{args.seed}')
+    return '-'.join(parts)
 
 
 def validate(model, val_loader, device, tags, category_tags, category_masks, min_threshold):
@@ -96,9 +124,10 @@ def train_model(args):
     tags, category_tags = build_vocabulary(args.data_dir, args.exclude_tags)
     category_masks = build_category_masks(tags, category_tags)
     masks_tensor = torch.from_numpy(category_masks).float().to(device)
-    print(f'{len(tags)} tags, {args.head} head' + (f', excluding {", ".join(args.exclude_tags)}' if args.exclude_tags else ''))
+    print(f'{run_name(args)}: {len(tags)} tags, {args.head} head'
+          + (f', excluding {", ".join(args.exclude_tags)}' if args.exclude_tags else ''))
 
-    samples = load_samples(args.data_dir, 'train', tags, category_tags)
+    samples, _ = load_split(args.data_dir, tags, category_tags, args.split_mode, args.fold, args.num_folds)
     train_samples, val_samples = train_val_split(samples, seed=args.seed)
     print(f'train: {len(train_samples)}, val: {len(val_samples)}')
 
@@ -113,18 +142,17 @@ def train_model(args):
 
     model = SidewalkTagger(args.backbone, len(tags), args.image_size, args.pretrained, head=args.head).to(device)
     model.init_category_bias(category_prevalence(train_samples))
-    criterion = build_criterion(args, train_samples, category_masks).to(device)
+    criterion = build_criterion(args.loss, compute_pos_weight(train_samples, category_masks)).to(device)
 
     if args.linear_probe:
         model.freeze_backbone()
-    head_params = [p for name, p in model.named_parameters() if not name.startswith('backbone.')]
-    param_groups = [{'params': head_params, 'lr': args.head_lr}]
+    param_groups = head_param_groups(model, args.head_lr, args.head_weight_decay)
     if not args.linear_probe:
-        param_groups.append({'params': model.backbone.parameters(), 'lr': args.lr})
+        param_groups.append({'params': model.backbone.parameters(), 'lr': args.lr, 'weight_decay': args.weight_decay})
     if args.backbone == 'cnn':
-        optimizer = optim.SGD(param_groups, lr=args.lr, momentum=0.9, weight_decay=args.weight_decay)
+        optimizer = optim.SGD(param_groups, lr=args.lr, momentum=0.9)
     else:
-        optimizer = optim.AdamW(param_groups, weight_decay=args.weight_decay)
+        optimizer = optim.AdamW(param_groups)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     use_amp = device.type == 'cuda'
@@ -151,17 +179,19 @@ def train_model(args):
         if args.linear_probe:
             model.backbone.eval()  # keeps BatchNorm statistics frozen too
         running_loss = 0.0
+        optimizer.zero_grad()
 
-        for inputs, labels, categories in train_loader:
+        for step, (inputs, labels, categories) in enumerate(train_loader, 1):
             inputs, labels, categories = inputs.to(device), labels.to(device), categories.to(device)
             masks = masks_tensor[categories]
-            optimizer.zero_grad()
             with torch.amp.autocast(device.type, enabled=use_amp):
                 outputs = model(inputs, categories)
                 loss = criterion(outputs, labels, masks)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
+            scaler.scale(loss / args.accumulate).backward()
+            if step % args.accumulate == 0 or step == len(train_loader):
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad()
             running_loss += loss.item()
 
         summary, thresholds = validate(model, val_loader, device, tags, category_tags, category_masks, args.min_threshold)
@@ -186,6 +216,9 @@ def train_model(args):
                 'select_by': args.select_by,
                 'val_loss': summary['loss'],
                 'val_macro_f1': float(summary['macro_f1']),
+                'config': config_name(args),
+                'run_name': run_name(args),
+                'args': vars(args),  # evaluate.py rebuilds the same split from these
             }, checkpoint_path)
             best_epoch = epoch + 1
 
