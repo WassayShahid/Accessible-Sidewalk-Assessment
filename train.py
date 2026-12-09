@@ -7,7 +7,7 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
-from dataset import (PROCESSED_DIR, REPO_DIR, SPLIT_MODES, SidewalkDataset, build_category_masks, build_transform,
+from dataset import (PROCESSED_DIR, REPO_DIR, SidewalkDataset, build_category_masks, build_transform,
                      build_vocabulary, category_prevalence, compute_pos_weight, load_split, rare_tag_sampler,
                      train_val_split)
 from losses import LOSSES, build_criterion
@@ -43,10 +43,6 @@ def parse_args(argv=None):
     parser.add_argument('--min-threshold', type=float, default=MIN_THRESHOLD)
     parser.add_argument('--select-by', choices=['loss', 'macro_f1'], default='loss',
                         help='validation metric for keeping the best epoch')
-    parser.add_argument('--split-mode', choices=SPLIT_MODES, default='official',
-                        help='official train/test split, or pooled train+test with --fold as the test set')
-    parser.add_argument('--fold', type=int, default=0, help='test fold for --split-mode pooled')
-    parser.add_argument('--num-folds', type=int, default=5)
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--batch-size', type=int)
     parser.add_argument('--accumulate', type=int, default=1,
@@ -80,7 +76,7 @@ def parse_args(argv=None):
 
 
 def config_name(args):
-    """Names the experimental setting, without the seed or fold, so replicates can be grouped."""
+    """Names the experimental setting, without the seed, so replicates can be grouped."""
     defaults = BACKBONE_DEFAULTS[args.backbone]
     parts = [args.backbone, args.loss, args.head]
     if args.oversample:
@@ -92,15 +88,18 @@ def config_name(args):
     if args.weight_decay != defaults['weight_decay'] or args.head_weight_decay != args.weight_decay:
         parts.append(f'wd{args.weight_decay:g}' + ('' if args.head_weight_decay == args.weight_decay
                                                     else f'-hwd{args.head_weight_decay:g}'))
-    if args.split_mode == 'pooled':
-        parts.append('pooled')
+    # The progress-report settings, so a reproduction of that run doesn't overwrite the --head shared ablation.
+    if args.min_threshold != MIN_THRESHOLD:
+        parts.append(f'min{args.min_threshold:g}')
+    if args.select_by != 'loss':
+        parts.append(f'by{args.select_by.replace("_", "")}')
+    if sorted(args.exclude_tags) != sorted(DEFAULT_EXCLUDED_TAGS):
+        parts.append('excl-' + '-'.join(sorted(args.exclude_tags)) if args.exclude_tags else 'alltags')
     return '-'.join(parts)
 
 
 def run_name(args):
     parts = [config_name(args)]
-    if args.split_mode == 'pooled':
-        parts.append(f'fold{args.fold}')
     if args.seed != DEFAULT_SEED:
         parts.append(f'seed{args.seed}')
     return '-'.join(parts)
@@ -127,7 +126,7 @@ def train_model(args):
     print(f'{run_name(args)}: {len(tags)} tags, {args.head} head'
           + (f', excluding {", ".join(args.exclude_tags)}' if args.exclude_tags else ''))
 
-    samples, _ = load_split(args.data_dir, tags, category_tags, args.split_mode, args.fold, args.num_folds)
+    samples, _ = load_split(args.data_dir, tags, category_tags)
     train_samples, val_samples = train_val_split(samples, seed=args.seed)
     print(f'train: {len(train_samples)}, val: {len(val_samples)}')
 

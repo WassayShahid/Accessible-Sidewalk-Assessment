@@ -122,8 +122,6 @@ def errors(args):
 
 def shift(args):
     frame, summary = load_predictions(args.predictions)
-    if summary.get('split_mode') == 'pooled':
-        print('Note: this run used a pooled split, so its training rates are not the official train CSV rates.')
     prefix = output_prefix(args.predictions)
     rows = []
     for category in CATEGORIES:

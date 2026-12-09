@@ -23,7 +23,7 @@ def print_summary(name, summary):
 
 
 def summary_record(results):
-    """Headline numbers for one run, as aggregate.py and train_head.py report them."""
+    """Headline numbers for one run, as evaluate.py and train_head.py report them."""
     benchmark = summarize(results, BENCHMARK_MIN_SUPPORT)
     record = {
         'benchmark_tags': benchmark['num_tags'],
@@ -72,11 +72,8 @@ def main(argv=None):
     category_masks = build_category_masks(tags, category_tags)
     thresholds = np.array(checkpoint['thresholds'])
 
-    # Checkpoints from before pooled splits existed have no 'args' and used the official split.
-    train_args = checkpoint.get('args', {})
-    split_mode = train_args.get('split_mode', 'official')
-    _, samples = load_split(args.data_dir, tags, category_tags, split_mode,
-                            train_args.get('fold', 0), train_args.get('num_folds', 5))
+    train_args = checkpoint.get('args', {})  # older checkpoints have no 'args'
+    _, samples = load_split(args.data_dir, tags, category_tags)
     test_set = SidewalkDataset(samples, build_transform(checkpoint['backbone'], checkpoint['image_size']))
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
@@ -97,8 +94,6 @@ def main(argv=None):
     summary.update({
         'run_name': checkpoint.get('run_name', name),
         'config': checkpoint.get('config', name),
-        'split_mode': split_mode,
-        'fold': train_args.get('fold', 0),
         'seed': train_args.get('seed', 42),
         'epoch': checkpoint.get('epoch'),
         'category_tags': category_tags,  # analyze.py needs to know which tags are valid per category

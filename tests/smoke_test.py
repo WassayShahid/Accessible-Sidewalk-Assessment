@@ -14,17 +14,16 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import aggregate
 import analyze
+import baseline
 import evaluate
 import extract_features
 import gradcam
 import prepare_data
-import run_experiment
 import train
 import train_head
-from dataset import (CATEGORIES, build_category_masks, build_vocabulary, category_prevalence, compute_pos_weight, make_split,
-                     load_samples)
+from dataset import (CATEGORIES, build_category_masks, build_vocabulary, category_prevalence, compute_pos_weight,
+                     load_samples, load_split)
 from losses import MaskedAsymmetricLoss, MaskedBCELoss, MaskedFocalLoss
 from metrics import apply_thresholds, masked_bce, per_tag_metrics, summarize, tune_thresholds
 from model import ConvNeuralNet, SidewalkTagger, load_checkpoint
@@ -248,19 +247,18 @@ def test_asymmetric_loss():
     assert criterion(torch.tensor([[5.0, 0.0]]), torch.tensor([[0.0, 1.0]]), masks) > 0
 
 
-def test_splits(data_dir):
+def test_baseline(tmp, data_dir):
     tags, category_tags = build_vocabulary(data_dir)
-    train_samples = load_samples(data_dir, 'train', tags, category_tags)
-    test_samples = load_samples(data_dir, 'test', tags, category_tags)
-    assert make_split(train_samples, test_samples)[1].paths == test_samples.paths
-
-    seen = []
-    for fold in range(4):
-        train_part, test_part = make_split(train_samples, test_samples, 'pooled', fold, num_folds=4)
-        assert len(train_part) + len(test_part) == 64 and not set(train_part.paths) & set(test_part.paths)
-        assert set(test_part.categories) == {0, 1, 2, 3}  # stratified by category
-        seen += test_part.paths
-    assert sorted(seen) == sorted(train_samples.paths + test_samples.paths)  # every image is tested exactly once
+    train_samples, test_samples = load_split(data_dir, tags, category_tags)
+    assert test_samples.paths == load_samples(data_dir, 'test', tags, category_tags).paths
+    predictions = baseline.majority_predictions(train_samples, test_samples)
+    assert predictions.dtype == bool and predictions.shape == test_samples.labels.shape
+    for c in range(len(CATEGORIES)):  # the same tags are predicted for every image of a category
+        rows = predictions[test_samples.categories == c]
+        assert (rows == rows[0]).all()
+    results = os.path.join(tmp, 'baseline-results')
+    baseline.main(['--data-dir', data_dir, '--output-dir', results])
+    assert os.path.exists(os.path.join(results, 'majority-baseline-summary.json'))
 
 
 def test_run_names():
@@ -268,8 +266,9 @@ def test_run_names():
         return train.run_name(train.parse_args(['--backbone', 'resnet50', *extra]))
     assert name() == 'resnet50-bce-bias'
     assert name('--seed', '3') == 'resnet50-bce-bias-seed3'
-    assert name('--split-mode', 'pooled', '--fold', '2') == 'resnet50-bce-bias-pooled-fold2'
     assert name('--image-size', '448', '--loss', 'asl') == 'resnet50-asl-bias-448px'
+    assert (name('--head', 'shared', '--min-threshold', '0.05', '--select-by', 'macro_f1', '--exclude-tags')
+            == 'resnet50-bce-shared-min0.05-bymacrof1-alltags')
     assert name('--weight-decay', '0.01') == 'resnet50-bce-bias-wd0.01'
     assert name('--head-weight-decay', '0') == 'resnet50-bce-bias-wd0.0001-hwd0'
     args = train.parse_args(['--backbone', 'dinov2'])
@@ -277,27 +276,21 @@ def test_run_names():
 
 
 def test_phase2_tools(tmp, data_dir):
-    """run_experiment over seeds and pooled folds, aggregate, the three analyses and Grad-CAM."""
+    """A seeded run with gradient accumulation, evaluate's outputs, the three analyses and Grad-CAM."""
     checkpoints, results = os.path.join(tmp, 'exp-checkpoints'), os.path.join(tmp, 'exp-results')
-    common = ['--data-dir', data_dir, '--checkpoint-dir', checkpoints, '--results-dir', results, '--num-workers', '0']
-    model_args = ['--', '--backbone', 'resnet50', '--no-pretrained', '--epochs', '1', '--batch-size', '4',
-                  '--image-size', '64', '--accumulate', '2']
-    run_experiment.main(common + ['--seeds', '0', '1'] + model_args)
-    run_experiment.main(common + ['--seeds', '0', '1'] + model_args)  # second time: everything is skipped
-    run_experiment.main(common + ['--folds', '0', '1', '--num-folds', '4'] + model_args)
-
-    table = aggregate.main([results])
-    assert table.loc['resnet50-bce-bias-64px', 'runs'] == 2
-    assert table.loc['resnet50-bce-bias-64px-pooled', 'runs'] == 2
-    assert not os.path.exists(os.path.join(checkpoints, 'resnet50-bce-bias-64px-seed1-last.pth'))
-    assert os.path.exists(os.path.join(results, 'aggregate_per_tag.csv'))
+    args = train.parse_args(['--data-dir', data_dir, '--output-dir', checkpoints, '--backbone', 'resnet50',
+                             '--no-pretrained', '--epochs', '1', '--batch-size', '4', '--image-size', '64',
+                             '--accumulate', '2', '--seed', '1', '--num-workers', '0'])
+    checkpoint = train.train_model(args)
+    assert os.path.basename(checkpoint) == 'resnet50-bce-bias-64px-seed1.pth'
+    evaluate.main([checkpoint, '--data-dir', data_dir, '--output-dir', results, '--num-workers', '0'])
+    assert os.path.exists(os.path.join(results, 'resnet50-bce-bias-64px-seed1-summary.json'))
 
     predictions = os.path.join(results, 'resnet50-bce-bias-64px-seed1-predictions.csv')
     frame = pd.read_csv(predictions)
     assert len(frame) == 16 and {'path', 'category', 'city', 'prob:narrow', 'pred:narrow', 'true:narrow'} <= set(frame.columns)
     analyze.main(['errors', predictions])
     analyze.main(['shift', predictions, '--data-dir', data_dir])
-    checkpoint = os.path.join(checkpoints, 'resnet50-bce-bias-64px-seed1.pth')
     analyze.main(['weights', checkpoint, '--data-dir', data_dir])
     for suffix in ('confusions.csv', 'misses.csv', 'exact-match.csv', 'cities.csv', 'shift.csv'):
         assert os.path.exists(predictions.replace('predictions.csv', suffix)), suffix
@@ -331,10 +324,6 @@ def test_feature_sweep(tmp, data_dir):
     assert len(pd.read_csv(output)) == 16
     train_head.main([features] + sweep)  # already done: nothing is added
     assert len(pd.read_csv(output)) == 16
-    train_head.main([features, '--folds', '0', '1', '--num-folds', '4', '--seeds', '0', '--epochs', '2',
-                     '--results-dir', results])
-    rows = pd.read_csv(output)
-    assert len(rows) == 18 and (rows['split_mode'] == 'pooled').sum() == 2
     assert os.path.exists(output.replace('.csv', '-summary.csv'))
 
 
@@ -372,7 +361,7 @@ def main():
         test_linear_probe_freezes_backbone(tmp, data_dir)
         test_resume(tmp, jpeg_dir)
         test_asymmetric_loss()
-        test_splits(data_dir)
+        test_baseline(tmp, data_dir)
         test_run_names()
         test_phase2_tools(tmp, data_dir)
         test_feature_sweep(tmp, data_dir)

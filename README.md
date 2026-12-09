@@ -47,9 +47,9 @@ python prepare_data.py --zip-dir Validated --jpeg --categories Crosswalk
 
 ### Colab
 
-[colab/train_colab.ipynb](colab/train_colab.ipynb) downloads, crops, trains and evaluates on a Colab GPU, keeping crops and checkpoints in Google Drive so a disconnect loses little. Run `python colab/package_code.py`, upload the resulting `colab/sidewalk-code.zip` to `My Drive/sidewalk/`, then open the notebook in Colab and run all. Pass `--resume` to `train.py` anywhere to continue an interrupted run.
+[colab/train_colab.ipynb](colab/train_colab.ipynb) runs every final-report experiment on one Colab GPU, in about 2 hours after the first-time data download. It covers the majority-vote baseline, the main ResNet-50 run, error analysis, and the cached-feature sweeps. Crops, checkpoints, features and results are kept in Google Drive, so a disconnect loses little.
 
-To bill a Google Cloud project instead, use [colab/train_colab_enterprise.ipynb](colab/train_colab_enterprise.ipynb) in Colab Enterprise. It is the same notebook with a Cloud Storage bucket in place of Drive: upload the zip to the bucket and put the bucket name in the first cell.
+To use it, run `python colab/package_code.py`, upload the resulting `colab/sidewalk-code.zip` to `My Drive/sidewalk/`, and open the notebook in Colab. Run sections 1 to 4, then the section 5 cells one at a time. Pass `--resume` to `train.py` anywhere to continue an interrupted run.
 
 | Category | Train | Test | Tag columns |
 | --- | --- | --- | --- |
@@ -89,7 +89,7 @@ python train.py --backbone dinov2 --loss asl
 python train.py --backbone dinov2 --image-size 448 --batch-size 16 --accumulate 2
 ```
 
-Each run keeps the epoch with the lowest validation loss in `checkpoints/`, along with thresholds tuned on the validation set. Checkpoints are named after the setting, for example `resnet50-bce-bias.pth`. A non-default image size, weight decay, seed or pooled fold adds a suffix such as `-448px`, `-wd0.01`, `-seed3` or `-pooled-fold2`. Lower `--batch-size` if you run out of GPU memory.
+Each run keeps the epoch with the lowest validation loss in `checkpoints/`, along with thresholds tuned on the validation set. Checkpoints are named after the setting, for example `resnet50-bce-bias.pth`. A non-default image size, weight decay, seed, threshold floor, epoch selection or tag exclusion adds a suffix such as `-448px`, `-wd0.01`, `-seed3`, `-min0.05`, `-bymacrof1` or `-alltags`. Lower `--batch-size` if you run out of GPU memory.
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -98,7 +98,6 @@ Each run keeps the epoch with the lowest validation loss in `checkpoints/`, alon
 | `--select-by` | `loss` | Keep the epoch with the lowest validation BCE (`loss`) or the highest validation macro F1 (`macro_f1`) |
 | `--exclude-tags` | `tactile-warning` | Tags left out of training and scoring. Pass `--exclude-tags` with nothing after it to keep every tag. |
 | `--loss` | `bce` | Also `weighted_bce`, `focal`, and `asl` (asymmetric loss: down-weights easy negatives, aimed at precision) |
-| `--split-mode` | `official` | `pooled` combines train and test and uses `--fold` (of `--num-folds`, default 5) as the test set |
 | `--seed` | `42` | Changes the validation split and the initialisation |
 | `--accumulate` | `1` | Gradient accumulation steps, for a larger effective batch than fits in memory |
 | `--weight-decay`, `--head-weight-decay` | backbone default | Weight decay for the backbone and for the head's weights. Head biases are never decayed. |
@@ -110,11 +109,11 @@ To reproduce the progress-report baseline, run `python train.py --backbone resne
 ## Evaluation and prediction
 
 ```bash
-python evaluate.py checkpoints/cnn-bce.pth
-python predict.py checkpoints/cnn-bce.pth --category CurbRamp --image crop.png
+python evaluate.py checkpoints/resnet50-bce-bias.pth
+python predict.py checkpoints/resnet50-bce-bias.pth --category CurbRamp --image crop.png
 ```
 
-`evaluate.py` prints per-tag precision, recall and F1, then macro, micro and weighted F1 overall and per category. It evaluates on the same test set the run trained against: the official one, or the run's pooled fold. It saves three files to `results/`:
+`evaluate.py` prints per-tag precision, recall and F1, then macro, micro and weighted F1 overall and per category. It saves three files to `results/`:
 
 - `<run>.csv`: per-tag results
 - `<run>-predictions.csv`: every test image's probability, prediction and true label for each tag
@@ -124,23 +123,13 @@ Leave out `--image` in `predict.py` to open a file picker.
 
 ## Experiments
 
-### Repeated runs (seeds and pooled folds)
-
-`run_experiment.py` trains and evaluates one setting several times, then prints the mean and standard deviation. Everything after `--` goes to `train.py`. Finished runs are skipped, so after a disconnect you can rerun the same command.
+### Majority-vote baseline
 
 ```bash
-# Official split, 5 seeds (different validation splits and initialisations)
-python run_experiment.py --seeds 0 1 2 3 4 -- --backbone resnet50
-
-# Pooled train+test, 5-fold cross-validation: removes the train/test label shift
-python run_experiment.py --folds 0 1 2 3 4 -- --backbone resnet50
-
-# Summarise everything in results/ again, or only some settings
-python aggregate.py results
-python aggregate.py results --configs resnet50-bce-bias resnet50-bce-shared
+python baseline.py
 ```
 
-`aggregate.py` writes `results/aggregate.csv` (one row per setting) and `results/aggregate_per_tag.csv`.
+For each category, it predicts every tag present on more than half of that category's training images. It needs no GPU and runs in seconds. It saves `results/majority-baseline.csv` and `-summary.json`, in the same format as `evaluate.py`.
 
 ### Error analysis
 
@@ -169,9 +158,6 @@ python train_head.py features/dinov2-224.npz --weight-decays 0 1e-5 1e-4 1e-3 1e
 
 # Heads and losses
 python train_head.py features/dinov2-224.npz --heads shared bias separate --losses bce weighted_bce focal asl
-
-# Pooled cross-validation
-python train_head.py features/dinov2-224.npz --folds 0 1 2 3 4
 ```
 
 Every combination of `--heads`, `--losses`, `--weight-decays`, `--oversample no yes` and `--seeds` (default 0 to 4) is run. Results go to `results/head_sweep-<features>.csv` and its `-summary.csv`, with the mean and standard deviation per setting. The `weight_norm_spearman` column is the correlation between each tag's training count and its output-weight norm. Cached features skip image augmentation, so these numbers are a fast guide rather than a replacement for `train.py --linear-probe`.

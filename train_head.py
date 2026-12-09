@@ -3,9 +3,8 @@ linear probe; each run takes seconds, so many settings and seeds are affordable.
 
     python train_head.py features/dinov2-224.npz --weight-decays 0 1e-5 1e-4 1e-3 1e-2 1e-1 --seeds 0 1 2 3 4
     python train_head.py features/resnet50-224.npz --heads shared bias separate --losses bce weighted_bce focal asl
-    python train_head.py features/dinov2-224.npz --folds 0 1 2 3 4
 
-Every combination of --heads, --losses, --weight-decays, --oversample and --seeds (and --folds) is run.
+Every combination of --heads, --losses, --weight-decays, --oversample and --seeds is run.
 Rows are appended to <results-dir>/head_sweep-<features name>.csv as they finish, and runs already in that
 file are skipped. At the end, mean and standard deviation per setting are printed and saved.
 """
@@ -19,14 +18,14 @@ import pandas as pd
 import torch
 import torch.optim as optim
 
-from dataset import (REPO_DIR, Samples, build_category_masks, category_prevalence, compute_pos_weight, make_split,
+from dataset import (REPO_DIR, Samples, build_category_masks, category_prevalence, compute_pos_weight,
                      rare_tag_weights, train_val_split)
 from evaluate import summary_record
 from losses import LOSSES, build_criterion
 from metrics import MIN_THRESHOLD, apply_thresholds, masked_bce, per_tag_metrics, tune_thresholds
 from model import HEADS, SidewalkTagger, head_param_groups
 
-SETTING = ['features', 'head', 'loss', 'weight_decay', 'oversample', 'split_mode']
+SETTING = ['features', 'head', 'loss', 'weight_decay', 'oversample']
 
 
 def load_features(path):
@@ -130,8 +129,6 @@ def main(argv=None):
     parser.add_argument('--oversample', nargs='+', choices=['no', 'yes'], default=['no'],
                         help="'no', 'yes', or both to compare")
     parser.add_argument('--seeds', nargs='+', type=int, default=[0, 1, 2, 3, 4])
-    parser.add_argument('--folds', nargs='+', type=int, help='use pooled train+test with these test folds')
-    parser.add_argument('--num-folds', type=int, default=5)
     parser.add_argument('--epochs', type=int, default=30)
     parser.add_argument('--batch-size', type=int, default=256)
     parser.add_argument('--lr', type=float, default=1e-3)
@@ -146,23 +143,20 @@ def main(argv=None):
     output = os.path.join(args.results_dir, f'head_sweep-{features_name}.csv')
     done = pd.read_csv(output) if os.path.exists(output) else pd.DataFrame()
 
-    split_mode = 'pooled' if args.folds else 'official'
-    combinations = list(itertools.product(args.heads, args.losses, args.weight_decays, args.oversample,
-                                          args.folds or [0], args.seeds))
+    combinations = list(itertools.product(args.heads, args.losses, args.weight_decays, args.oversample, args.seeds))
     print(f'{len(combinations)} runs on {features_name} ({train_samples.features.shape[1]} features), {device}')
 
-    for i, (head, loss, weight_decay, oversample, fold, seed) in enumerate(combinations, 1):
+    for i, (head, loss, weight_decay, oversample, seed) in enumerate(combinations, 1):
         setting = {'features': features_name, 'head': head, 'loss': loss, 'weight_decay': weight_decay,
-                   'oversample': oversample == 'yes', 'split_mode': split_mode}
-        key = {**setting, 'fold': fold, 'seed': seed}
+                   'oversample': oversample == 'yes'}
+        key = {**setting, 'seed': seed}
         if not done.empty and (done[list(key)] == pd.Series(key)).all(axis=1).any():
             continue
 
-        train_val, test = make_split(train_samples, test_samples, split_mode, fold, args.num_folds)
-        train_part, val_part = train_val_split(train_val, seed=seed)
-        record, _ = run_head(train_part, val_part, test, tags, category_tags, setting, seed, args, device)
+        train_part, val_part = train_val_split(train_samples, seed=seed)
+        record, _ = run_head(train_part, val_part, test_samples, tags, category_tags, setting, seed, args, device)
         row = {**key, **record}
-        print(f"[{i}/{len(combinations)}] {head} {loss} wd={weight_decay:g} oversample={oversample} fold={fold} "
+        print(f"[{i}/{len(combinations)}] {head} {loss} wd={weight_decay:g} oversample={oversample} "
               f"seed={seed}: benchmark macro F1 {record['benchmark_macro_f1']:.3f}, rare {record['rare_macro_f1']:.3f}",
               flush=True)
         pd.DataFrame([row]).to_csv(output, mode='a', header=not os.path.exists(output), index=False)

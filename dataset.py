@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset, WeightedRandomSampler
 from torchvision import transforms
 
@@ -15,10 +15,6 @@ PROCESSED_DIR = os.path.join(REPO_DIR, 'data', 'processed')
 
 CATEGORIES = ['CurbRamp', 'SurfaceProblem', 'Obstacle', 'Crosswalk']
 META_COLUMNS = ['filename', 'normalized_x', 'normalized_y']
-
-SPLIT_MODES = ['official', 'pooled']
-# Fixed so every seed sees the same folds, and each image is in exactly one test fold.
-FOLD_SEED = 0
 
 IMAGENET_STATS = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 CLIP_STATS = ((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711))
@@ -38,12 +34,6 @@ class Samples:
     def select(self, indices):
         features = None if self.features is None else self.features[indices]
         return Samples([self.paths[i] for i in indices], self.labels[indices], self.categories[indices], features)
-
-
-def concat_samples(first, second):
-    features = None if first.features is None else np.concatenate([first.features, second.features])
-    return Samples(list(first.paths) + list(second.paths), np.concatenate([first.labels, second.labels]),
-                   np.concatenate([first.categories, second.categories]), features)
 
 
 def build_vocabulary(data_dir, exclude_tags=()):
@@ -95,28 +85,10 @@ def load_samples(data_dir, split, tags, category_tags, check_images=True):
     return Samples(paths, np.concatenate(labels), np.concatenate(categories))
 
 
-def make_split(train, test, split_mode='official', fold=0, num_folds=5):
-    """Returns (train_val, test).
-
-    official: the dataset's own split, which Liu et al. use, so results are comparable with theirs.
-    pooled:   train and test combined, and fold `fold` of a category-stratified k-fold becomes the test set.
-              The official test labels are much sparser for some tags (narrow is on 60% of training obstacles but
-              17% of test ones), so pooling shows how much of the error comes from that shift.
-    """
-    if split_mode == 'official':
-        return train, test
-    if not 0 <= fold < num_folds:
-        raise ValueError(f'fold must be between 0 and {num_folds - 1}')
-    pooled = concat_samples(train, test)
-    folds = StratifiedKFold(num_folds, shuffle=True, random_state=FOLD_SEED).split(np.zeros(len(pooled)), pooled.categories)
-    train_idx, test_idx = list(folds)[fold]
-    return pooled.select(train_idx), pooled.select(test_idx)
-
-
-def load_split(data_dir, tags, category_tags, split_mode='official', fold=0, num_folds=5):
-    train = load_samples(data_dir, 'train', tags, category_tags)
-    test = load_samples(data_dir, 'test', tags, category_tags)
-    return make_split(train, test, split_mode, fold, num_folds)
+def load_split(data_dir, tags, category_tags):
+    """The dataset's official (train, test) split, which Liu et al. use, so results are comparable with theirs."""
+    return (load_samples(data_dir, 'train', tags, category_tags),
+            load_samples(data_dir, 'test', tags, category_tags))
 
 
 def city_of(path):
